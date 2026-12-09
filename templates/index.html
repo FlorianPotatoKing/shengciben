@@ -14,20 +14,33 @@
   <form method="post" action="{{ url_for('add_word') }}" class="form add-form">
     <label>
       <span>单词 *</span>
-      <input type="text" name="word" required placeholder="例如：serendipity">
+      <input type="text" name="word" id="word-input" required placeholder="例如：serendipity">
     </label>
     <label>
-      <span>释义 *</span>
-      <input type="text" name="meaning" required placeholder="例如：意外发现美好事物的运气">
+      <span>释义（留空会自动查询）</span>
+      <textarea name="meaning" id="meaning-input" rows="2" placeholder="例如：意外发现美好事物的运气"></textarea>
     </label>
-    <label class="span-2">
-      <span>例句（可选，复习时会挖空考你）</span>
-      <textarea name="example" rows="2" placeholder="例如：A fortunate stroke of serendipity led to the discovery."></textarea>
-    </label>
-    <div class="span-2">
+    <div class="span-2 add-actions">
+      <button type="button" id="auto-lookup-btn" class="btn btn-ghost">🔍 自动查询</button>
       <button type="submit" class="btn btn-primary">添加</button>
+      <span id="lookup-status" class="lookup-status"></span>
     </div>
   </form>
+</section>
+
+<section class="card">
+  <h2 class="card-title">中译英</h2>
+  <form class="form add-form" onsubmit="return false;">
+    <label>
+      <span>中文</span>
+      <input type="text" id="zh-input" placeholder="例如：幸福、苹果、跑步">
+    </label>
+    <div class="span-2 add-actions">
+      <button type="button" id="zh-lookup-btn" class="btn btn-ghost">🔍 中译英查询</button>
+      <span id="zh-lookup-status" class="lookup-status"></span>
+    </div>
+  </form>
+  <div id="zh-results" class="zh-results"></div>
 </section>
 
 <details class="card details">
@@ -53,14 +66,13 @@
   {% if words %}
   <table class="word-table">
     <thead>
-      <tr><th>单词</th><th>释义</th><th>例句</th><th>熟练度</th><th>操作</th></tr>
+      <tr><th>单词</th><th>释义</th><th>熟练度</th><th>操作</th></tr>
     </thead>
     <tbody>
       {% for w in words %}
       <tr>
         <td class="word-cell" data-label="单词">{{ w.word }}</td>
-        <td data-label="释义">{{ w.meaning }}</td>
-        <td class="example-cell" data-label="例句">{{ w.example or "—" }}</td>
+        <td class="meaning-cell" data-label="释义">{{ w.meaning }}</td>
         <td data-label="熟练度">
           <span class="box-dots">{{ box_dots(w.box) | safe }}</span>
         </td>
@@ -90,4 +102,133 @@
   <p class="empty">还没有单词，先在上方录入一个吧。</p>
   {% endif %}
 </section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  (function () {
+    const wordInput = document.getElementById("word-input");
+    const meaningInput = document.getElementById("meaning-input");
+    const lookupBtn = document.getElementById("auto-lookup-btn");
+    const status = document.getElementById("lookup-status");
+    if (!wordInput || !meaningInput || !lookupBtn) return;
+
+    function setStatus(msg, isError) {
+      status.textContent = msg || "";
+      status.classList.toggle("is-error", !!isError);
+    }
+
+    async function doLookup() {
+      const word = wordInput.value.trim();
+      if (!word) {
+        setStatus("请先输入英文单词", true);
+        return;
+      }
+      lookupBtn.disabled = true;
+      setStatus("查询中…");
+      try {
+        const res = await fetch("/api/dict?word=" + encodeURIComponent(word));
+        const data = await res.json();
+        if (data.ok) {
+          meaningInput.value = data.meanings.join("；");
+          setStatus("已填入主要中文释义和词性");
+        } else {
+          setStatus(data.error || "未查到，请手动填写", true);
+        }
+      } catch (e) {
+        setStatus("查询失败，请检查网络后重试", true);
+      } finally {
+        lookupBtn.disabled = false;
+      }
+    }
+
+    lookupBtn.addEventListener("click", doLookup);
+    // 在单词框里按回车 = 自动查询，而不是直接提交表单
+    wordInput.addEventListener("keydown", function (e) {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        doLookup();
+      }
+    });
+
+    // —— 中译英 ——
+    const zhInput = document.getElementById("zh-input");
+    const zhLookupBtn = document.getElementById("zh-lookup-btn");
+    const zhStatus = document.getElementById("zh-lookup-status");
+    const zhResults = document.getElementById("zh-results");
+    if (zhInput && zhLookupBtn && zhStatus && zhResults) {
+      let zhData = [];
+
+      function escapeHtml(str) {
+        const div = document.createElement("div");
+        div.textContent = str == null ? "" : String(str);
+        return div.innerHTML;
+      }
+
+      function setZhStatus(msg, isError) {
+        zhStatus.textContent = msg || "";
+        zhStatus.classList.toggle("is-error", !!isError);
+      }
+
+      async function doZhLookup() {
+        const word = zhInput.value.trim();
+        if (!word) {
+          setZhStatus("请先输入中文", true);
+          return;
+        }
+        zhLookupBtn.disabled = true;
+        setZhStatus("查询中…");
+        try {
+          const res = await fetch("/api/dict-zh?word=" + encodeURIComponent(word));
+          const data = await res.json();
+          if (data.ok) {
+            setZhStatus("");
+            renderZhResults(data.translations || []);
+          } else {
+            setZhStatus(data.error || "未查到，请换个说法", true);
+            zhResults.innerHTML = "";
+          }
+        } catch (e) {
+          setZhStatus("查询失败，请检查网络后重试", true);
+          zhResults.innerHTML = "";
+        } finally {
+          zhLookupBtn.disabled = false;
+        }
+      }
+
+      function renderZhResults(translations) {
+        zhData = translations;
+        if (!translations.length) {
+          zhResults.innerHTML = "";
+          return;
+        }
+        zhResults.innerHTML = translations.map(function (t, idx) {
+          const sense = t.sense ? "（" + escapeHtml(t.sense) + "）" : "";
+          return '<div class="zh-result">' +
+            '<span class="zh-word">' + escapeHtml(t.word) + "</span>" +
+            '<span class="zh-sense">' + sense + "</span>" +
+            '<button type="button" class="btn btn-ghost btn-sm zh-fill" data-idx="' + idx + '">填入</button>' +
+          "</div>";
+        }).join("");
+        zhResults.querySelectorAll(".zh-fill").forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            const t = zhData[Number(btn.dataset.idx)];
+            if (!t) return;
+            wordInput.value = t.word;
+            meaningInput.value = t.sense;
+            setZhStatus("已填入「" + t.word + "」，点上方「添加」保存", false);
+          });
+        });
+      }
+
+      zhLookupBtn.addEventListener("click", doZhLookup);
+      zhInput.addEventListener("keydown", function (e) {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          doZhLookup();
+        }
+      });
+    }
+  })();
+</script>
 {% endblock %}

@@ -113,6 +113,23 @@ a:hover { text-decoration: underline; }
   gap: 16px;
 }
 .span-2 { grid-column: span 2; }
+.add-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.lookup-status { font-size: 13px; color: var(--muted); }
+.lookup-status.is-error { color: var(--danger); }
+
+/* 中译英结果 */
+.zh-results { margin-top: 16px; display: flex; flex-direction: column; gap: 8px; }
+.zh-result {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  background: var(--bg);
+  border-radius: 8px;
+}
+.zh-word { font-weight: 600; font-size: 16px; }
+.zh-sense { color: var(--muted); font-size: 14px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.zh-fill { flex-shrink: 0; }
 
 /* 按钮 */
 .btn {
@@ -190,6 +207,7 @@ a:hover { text-decoration: underline; }
 .word-cell { font-weight: 600; white-space: nowrap; }
 .row-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .example-cell { color: var(--muted); max-width: 300px; }
+.meaning-cell { max-width: 360px; overflow-wrap: anywhere; }
 .box-dots { letter-spacing: 2px; color: var(--primary); }
 .box-neg { color: var(--danger); }
 .box-legend { color: var(--muted); font-size: 13px; margin: 0 0 12px; }

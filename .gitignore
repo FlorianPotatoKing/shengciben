@@ -5,6 +5,7 @@ __pycache__/
 venv/
 .env
 vocab.db
+vocab.db.bak
 instance/
 .claude/
 .DS_Store

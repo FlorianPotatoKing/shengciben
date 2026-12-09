@@ -1,18 +1,21 @@
 """生词本 —— 一个极简的个人背单词/好句网站。
 
 两个板块：
-  1. 单词：生词 + 释义 + 例句
+  1. 单词：生词 + 释义（自动查词典：每个词性只取前几个主要释义；支持中译英查词）
   2. 句子：写作/翻译用的例句 + 解释，按用户自定义分类存放
 
 技术栈：Flask + SQLite（标准库），密码用 werkzeug 哈希存储。
 本地运行：python app.py
 线上部署：gunicorn app:app（见 README.md）
 """
+import json
 import os
 import random
 import re
 import sqlite3
 from functools import wraps
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 from flask import (
     Flask,
@@ -38,6 +41,8 @@ app.secret_key = SECRET_KEY
 
 MAX_BOX = 5  # 记忆熟练度最高档（Leitner 盒子数）
 MIN_BOX = -3  # 熟练度最低档（负数 = 反复没记住，用红点表示）
+MAX_MEANINGS_PER_POS = 3  # 每个词性只保留前几个主要释义，避免生僻义项刷屏
+MAX_CE_TRANSLATIONS = 8  # 中译英最多返回的英文对应词数量
 
 # ---------------------------------------------------------------------------
 # 复习推荐权重：控制「新词 / 旧词」的出现频率。
@@ -66,8 +71,60 @@ def close_db(exc):
         db.close()
 
 
+# 义项之间用全角/半角分号分隔（「，」是近义词或括号内的顿号，不能拆）
+MEANING_SEP = re.compile(r"[；;]")
+POS_HEAD = re.compile(r"^([A-Za-z]+\.)\s+(.*)$")
+AUTO_LOOKUP_RE = re.compile(r"[A-Za-z]+\.\s")  # 有道自动查词的特征：'n. '、'v. ' 词性后跟空格
+
+
+def _split_meaning_parts(text):
+    """把一段释义里的多个义项（分号/逗号分隔）拆成列表。"""
+    return [p.strip() for p in MEANING_SEP.split(text or "") if p.strip()]
+
+
+def _trim_pos_item(item, limit):
+    """把单个 'v. 跑；奔跑；参加；…' 裁剪成 'v. 跑；奔跑；参加'（按词性保留前 limit 个义项）。"""
+    item = (item or "").strip()
+    if not item:
+        return None
+    m = POS_HEAD.match(item)
+    if m:
+        pos, body = m.group(1), _split_meaning_parts(m.group(2))
+    else:
+        pos, body = "", _split_meaning_parts(item)
+    if not body:
+        return None
+    joined = "；".join(body[:limit])
+    return f"{pos} {joined}" if pos else joined
+
+
+def trim_meanings(meaning, limit=MAX_MEANINGS_PER_POS):
+    """清洗旧数据：把一整串释义（可能含多个词性）按词性分组，每个词性只保留前 limit 个。
+
+    旧格式形如 'v. 跑；奔跑；…；n. 跑步；…'，词性标签混在释义里。
+    """
+    if not meaning:
+        return meaning
+    result, pos, buf = [], "", []
+    for seg in re.split(r"[；;]", meaning):
+        seg = seg.strip()
+        if not seg:
+            continue
+        m = POS_HEAD.match(seg)
+        if m:
+            if buf:
+                result.append(f"{pos} {'；'.join(buf[:limit])}" if pos else "；".join(buf[:limit]))
+            pos, buf = m.group(1), _split_meaning_parts(m.group(2))
+        else:
+            buf.extend(_split_meaning_parts(seg))
+    if buf:
+        result.append(f"{pos} {'；'.join(buf[:limit])}" if pos else "；".join(buf[:limit]))
+    return "；".join(result)
+
+
 def init_db():
     db = sqlite3.connect(DATABASE)
+    db.row_factory = sqlite3.Row
     db.executescript(
         """
         CREATE TABLE IF NOT EXISTS users (
@@ -127,6 +184,16 @@ def init_db():
         db.execute(
             "ALTER TABLE categories ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0"
         )
+    # 迁移：清理「自动查词」录入时塞满所有义项的旧释义。
+    # 自动查词的特征是释义里出现 'n. '、'v. ' 这类「词性+空格」的有道格式；
+    # 手动录入通常写作 'n.沉船'、'adj.陌生的'（词性后无空格），据此区分，避免误伤。
+    # 命中的条目把每个词性压缩为前几个主要义项，并清掉旧版遗留的例句。
+    for r in db.execute("SELECT id, meaning FROM words").fetchall():
+        if AUTO_LOOKUP_RE.search(r["meaning"] or ""):
+            db.execute(
+                "UPDATE words SET example = '', meaning = ? WHERE id = ?",
+                (trim_meanings(r["meaning"]), r["id"]),
+            )
     db.commit()
     db.close()
 
@@ -215,6 +282,98 @@ def logout():
 
 
 # ---------------------------------------------------------------------------
+# 词典查询（有道词典，免费、无需密钥）
+# ---------------------------------------------------------------------------
+DICT_BASE = "https://dict.youdao.com/jsonapi?q={word}&dicts={dicts}"
+
+
+def _fetch_dict(word, dicts):
+    """调用有道词典接口。dicts 形如 [["ec"], ["blng_sents_part"]]（英汉）或 [["ce"]]（汉英）。"""
+    payload = json.dumps({"count": 99, "dicts": dicts}, separators=(",", ":"))
+    url = DICT_BASE.format(word=quote(word), dicts=quote(payload))
+    req = Request(url, headers={"User-Agent": "Mozilla/5.0 (ShengCiBen)"})
+    with urlopen(req, timeout=8) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def lookup_word(word):
+    """查询有道英汉词典，返回主要中文释义（已含词性，如 n. / v. / adj.）。
+
+    每个词性只保留前几个主要释义，避免生僻义项刷屏。
+    查不到或网络异常时返回 None，调用方据此提示用户手动填写。
+    """
+    try:
+        data = _fetch_dict(word, [["ec"], ["blng_sents_part"]])
+    except Exception:
+        return None
+
+    items = []
+    for w in data.get("ec", {}).get("word", []):
+        for trs in w.get("trs", []):
+            for tr in trs.get("tr", []):
+                items.extend(tr.get("l", {}).get("i", []))
+
+    meanings = []
+    for item in items:
+        item = (item or "").strip()
+        # 过滤掉「【名】…」这类人名/专有名词条目，只保留真正的释义
+        if not item or item.startswith("【名】"):
+            continue
+        trimmed = _trim_pos_item(item, MAX_MEANINGS_PER_POS)
+        if trimmed:
+            meanings.append(trimmed)
+
+    if not meanings:
+        return None
+    return {"meanings": meanings}
+
+
+def _shorten_sense(text, limit=2):
+    """把中文义项说明简化：去掉括号注释（词源/人名/用法等），只保留前几个义项。"""
+    text = re.sub(r"（[^（）]*）", "", text or "")
+    parts = [p.strip() for p in re.split(r"[，；、,;]", text) if p.strip()]
+    return "，".join(parts[:limit])
+
+
+def _ce_english_word(l):
+    """从汉英词典的一条翻译里取出英文单词（l.i 里的 #text 字段）。"""
+    for item in l.get("i", []):
+        if isinstance(item, dict):
+            text = (item.get("#text") or "").strip()
+            if text:
+                return text
+    return None
+
+
+def lookup_zh_word(word):
+    """查询有道汉英词典，返回中文词的英文对应词（含中文义项说明，便于区分多义词）。
+
+    查不到或网络异常时返回 None。
+    """
+    try:
+        data = _fetch_dict(word, [["ce"]])
+    except Exception:
+        return None
+
+    translations, seen = [], set()
+    for w in data.get("ce", {}).get("word", []):
+        for trs in w.get("trs", []):
+            for tr in trs.get("tr", []):
+                l = tr.get("l", {})
+                en = _ce_english_word(l)
+                if not en or en in seen:
+                    continue
+                seen.add(en)
+                # 义项说明截短，去掉括号里冗长的词源/人名解释
+                sense = _shorten_sense(l.get("#tran") or "")
+                translations.append({"word": en, "sense": sense})
+
+    if not translations:
+        return None
+    return {"translations": translations[:MAX_CE_TRANSLATIONS]}
+
+
+# ---------------------------------------------------------------------------
 # 单词板块
 # ---------------------------------------------------------------------------
 @app.route("/")
@@ -248,16 +407,47 @@ def index():
     )
 
 
+@app.route("/api/dict")
+@login_required
+def api_dict():
+    word = request.args.get("word", "").strip()
+    if not word:
+        return jsonify({"ok": False, "error": "请输入单词"}), 400
+    result = lookup_word(word)
+    if not result:
+        return jsonify({"ok": False, "error": f"未查到「{word}」的释义"}), 404
+    return jsonify({"ok": True, "word": word, **result})
+
+
+@app.route("/api/dict-zh")
+@login_required
+def api_dict_zh():
+    word = request.args.get("word", "").strip()
+    if not word:
+        return jsonify({"ok": False, "error": "请输入中文"}), 400
+    result = lookup_zh_word(word)
+    if not result:
+        return jsonify({"ok": False, "error": f"未查到「{word}」的英文翻译"}), 404
+    return jsonify({"ok": True, "word": word, **result})
+
+
 @app.route("/words/add", methods=["POST"])
 @login_required
 def add_word():
     word = request.form.get("word", "").strip()
     meaning = request.form.get("meaning", "").strip()
-    example = request.form.get("example", "").strip()
 
-    if not word or not meaning:
-        flash("单词和释义不能为空", "error")
+    if not word:
+        flash("单词不能为空", "error")
         return redirect(url_for("index"))
+
+    # 没填释义时，自动查词典补全前几个主要中文释义（含词性）
+    if not meaning:
+        result = lookup_word(word)
+        if not result:
+            flash(f"未查到「{word}」的释义，请手动填写", "error")
+            return redirect(url_for("index"))
+        meaning = "；".join(result["meanings"])
 
     db = get_db()
     exists = db.execute(
@@ -269,8 +459,8 @@ def add_word():
         return redirect(url_for("index"))
 
     db.execute(
-        "INSERT INTO words (user_id, word, example, meaning) VALUES (?, ?, ?, ?)",
-        (session["user_id"], word, example, meaning),
+        "INSERT INTO words (user_id, word, meaning) VALUES (?, ?, ?)",
+        (session["user_id"], word, meaning),
     )
     db.commit()
     flash(f"已添加「{word}」", "success")
